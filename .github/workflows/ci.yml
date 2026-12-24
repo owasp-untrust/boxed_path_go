@@ -39,7 +39,7 @@ jobs:
       # Hosted Windows runners are elevated, so the symbolic link tests run
       # there as well as on Linux and macOS.
       - name: Test
-        run: go test -race -count=1 -coverpkg=.,./internal/backend,./internal/lexical,./internal/resolver-coverprofile=coverage.out ./...
+        run: go test -race -count=1 -coverpkg=.,./internal/backend,./internal/lexical,./internal/resolver -coverprofile=coverage.out ./...
 
       - name: Fuzz
         run: go test -run=^$ -fuzz=FuzzJoin -fuzztime=60s ./tests
