@@ -1,66 +1,60 @@
 package tests
 
 import (
+	"errors"
 	"io"
-	"os"
+	stdos "os"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"testing"
+	"time"
 
 	boxedpath "github.com/owasp-untrust/boxed_path_go"
 	"github.com/owasp-untrust/boxed_path_go/internal/testutil"
+	"github.com/owasp-untrust/boxed_path_go/os"
 )
-
-// policies lists every policy; file operations must behave alike under all
-// of them when no links are involved.
-var policies = []boxedpath.SymlinkPolicy{boxedpath.Disallow, boxedpath.UncheckedSymlinks}
 
 func TestFileLifecycle(t *testing.T) {
 	for _, policy := range policies {
 		t.Run(policy.String(), func(t *testing.T) {
 			f := testutil.NewFixture(t, boxedpath.WithSymlinkPolicy(policy))
+			sb := f.SB
 
-			dir := testutil.MustJoin(t, f.SB, "a", "b")
-			if err := dir.MkdirAll(0o755); err != nil {
+			dir := sb.Join(sb.Root(), "a", "b")
+			if err := os.MkdirAll(dir, 0o755); err != nil {
 				t.Fatalf("MkdirAll() error = %v", err)
 			}
-			if err := testutil.MustJoin(t, f.SB, "a", "c").Mkdir(0o755); err != nil {
+			if err := os.Mkdir(sb.Join("a", "c"), 0o755); err != nil {
 				t.Fatalf("Mkdir() error = %v", err)
 			}
 
-			file, err := dir.Join("f.txt")
-			if err != nil {
-				t.Fatal(err)
+			file := sb.Join(dir, "f.txt")
+			if _, err := os.Stat(file); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("Stat() before create error = %v, want %v", err, os.ErrNotExist)
 			}
-			if ok, err := file.Exists(); ok || err != nil {
-				t.Fatalf("Exists() before create = %v, %v; want false, nil", ok, err)
-			}
-			if err := file.WriteFile([]byte("hello"), 0o644); err != nil {
+			if err := os.WriteFile(file, []byte("hello"), 0o644); err != nil {
 				t.Fatalf("WriteFile() error = %v", err)
 			}
-			if ok, err := file.Exists(); !ok || err != nil {
-				t.Fatalf("Exists() after create = %v, %v; want true, nil", ok, err)
-			}
-			if data, err := file.ReadFile(); err != nil || string(data) != "hello" {
+			if data, err := os.ReadFile(file); err != nil || string(data) != "hello" {
 				t.Fatalf("ReadFile() = %q, %v", data, err)
 			}
-			if info, err := file.Stat(); err != nil || info.Size() != 5 {
+			if info, err := os.Stat(file); err != nil || info.Size() != 5 {
 				t.Fatalf("Stat() = %v, %v; want size 5", info, err)
 			}
-			if info, err := file.Lstat(); err != nil || !info.Mode().IsRegular() {
+			if info, err := os.Lstat(file); err != nil || !info.Mode().IsRegular() {
 				t.Fatalf("Lstat() = %v, %v; want a regular file", info, err)
 			}
 
-			renamed := testutil.MustJoin(t, f.SB, "a", "g.txt")
-			if err := file.Rename(renamed); err != nil {
+			renamed := sb.Join("a", "g.txt")
+			if err := os.Rename(file, renamed); err != nil {
 				t.Fatalf("Rename() error = %v", err)
 			}
-			if ok, _ := file.Exists(); ok {
-				t.Fatal("old name still exists after Rename")
+			if _, err := os.Stat(file); !os.IsNotExist(err) {
+				t.Fatalf("old name still exists after Rename: %v", err)
 			}
 
-			entries, err := testutil.MustJoin(t, f.SB, "a").ReadDir()
+			entries, err := os.ReadDir(sb.Join("a"))
 			if err != nil {
 				t.Fatalf("ReadDir() error = %v", err)
 			}
@@ -72,13 +66,13 @@ func TestFileLifecycle(t *testing.T) {
 				t.Fatalf("ReadDir() = %q, want %q", names, want)
 			}
 
-			if err := renamed.Remove(); err != nil {
+			if err := os.Remove(renamed); err != nil {
 				t.Fatalf("Remove() error = %v", err)
 			}
-			if err := testutil.MustJoin(t, f.SB, "a").RemoveAll(); err != nil {
+			if err := os.RemoveAll(sb.Join("a")); err != nil {
 				t.Fatalf("RemoveAll() error = %v", err)
 			}
-			if _, err := os.Stat(f.In("a")); !os.IsNotExist(err) {
+			if _, err := stdos.Stat(f.In("a")); !stdos.IsNotExist(err) {
 				t.Fatalf("directory survived RemoveAll: %v", err)
 			}
 		})
@@ -89,9 +83,9 @@ func TestOpenCreateOpenFile(t *testing.T) {
 	for _, policy := range policies {
 		t.Run(policy.String(), func(t *testing.T) {
 			f := testutil.NewFixture(t, boxedpath.WithSymlinkPolicy(policy))
-			p := testutil.MustJoin(t, f.SB, "log.txt")
+			p := f.SB.Join("log.txt")
 
-			w, err := p.Create()
+			w, err := os.Create(p)
 			if err != nil {
 				t.Fatalf("Create() error = %v", err)
 			}
@@ -100,14 +94,14 @@ func TestOpenCreateOpenFile(t *testing.T) {
 			}
 			w.Close()
 
-			a, err := p.OpenFile(os.O_WRONLY|os.O_APPEND, 0)
+			a, err := os.OpenFile(p, os.O_WRONLY|os.O_APPEND, 0)
 			if err != nil {
 				t.Fatalf("OpenFile() error = %v", err)
 			}
 			io.WriteString(a, "two\n")
 			a.Close()
 
-			r, err := p.Open()
+			r, err := os.Open(p)
 			if err != nil {
 				t.Fatalf("Open() error = %v", err)
 			}
@@ -124,12 +118,27 @@ func TestChmod(t *testing.T) {
 		t.Skip("Windows supports only the read-only bit")
 	}
 	f := testutil.NewFixture(t)
-	p := testutil.MustJoin(t, f.SB, "data", "safe.txt")
-	if err := p.Chmod(0o600); err != nil {
+	if err := os.Chmod(f.SB.Join("data", "safe.txt"), 0o600); err != nil {
 		t.Fatalf("Chmod() error = %v", err)
 	}
-	if info, _ := os.Stat(f.In("data/safe.txt")); info.Mode().Perm() != 0o600 {
+	if info, _ := stdos.Stat(f.In("data/safe.txt")); info.Mode().Perm() != 0o600 {
 		t.Fatalf("mode = %v, want 0600", info.Mode().Perm())
+	}
+}
+
+func TestChtimes(t *testing.T) {
+	for _, policy := range policies {
+		t.Run(policy.String(), func(t *testing.T) {
+			f := testutil.NewFixture(t, boxedpath.WithSymlinkPolicy(policy))
+			when := time.Date(2001, 2, 3, 4, 5, 6, 0, time.UTC)
+			if err := os.Chtimes(f.SB.Join("data", "safe.txt"), when, when); err != nil {
+				t.Fatalf("Chtimes() error = %v", err)
+			}
+			info, err := stdos.Stat(f.In("data/safe.txt"))
+			if err != nil || !info.ModTime().Equal(when) {
+				t.Fatalf("ModTime() = %v, %v; want %v", info.ModTime(), err, when)
+			}
+		})
 	}
 }
 
@@ -138,14 +147,14 @@ func TestRootCannotBeRemovedOrRenamed(t *testing.T) {
 		t.Run(policy.String(), func(t *testing.T) {
 			f := testutil.NewFixture(t, boxedpath.WithSymlinkPolicy(policy))
 			root := f.SB.Root()
-			other := testutil.MustJoin(t, f.SB, "x")
 
-			testutil.WantErr(t, root.Remove(), boxedpath.ErrSandboxRoot)
-			testutil.WantErr(t, root.RemoveAll(), boxedpath.ErrSandboxRoot)
-			testutil.WantErr(t, root.Rename(other), boxedpath.ErrSandboxRoot)
-			testutil.WantErr(t, testutil.MustJoin(t, f.SB, "data").Rename(root), boxedpath.ErrSandboxRoot)
+			testutil.WantErr(t, os.Remove(root), boxedpath.ErrSandboxRoot)
+			testutil.WantErr(t, os.RemoveAll(root), boxedpath.ErrSandboxRoot)
+			testutil.WantErr(t, os.RemoveAll(f.SB.Join("data", "..")), boxedpath.ErrSandboxRoot)
+			testutil.WantErr(t, os.Rename(root, f.SB.Join("x")), boxedpath.ErrSandboxRoot)
+			testutil.WantErr(t, os.Rename(f.SB.Join("data"), root), boxedpath.ErrSandboxRoot)
 
-			if _, err := os.Stat(filepath.Join(f.Root, "data", "safe.txt")); err != nil {
+			if _, err := stdos.Stat(filepath.Join(f.Root, "data", "safe.txt")); err != nil {
 				t.Fatalf("sandbox contents damaged: %v", err)
 			}
 		})
@@ -154,21 +163,79 @@ func TestRootCannotBeRemovedOrRenamed(t *testing.T) {
 
 func TestRenameAcrossSandboxesIsRejected(t *testing.T) {
 	a, b := testutil.NewFixture(t), testutil.NewFixture(t)
-	err := testutil.MustJoin(t, a.SB, "data", "safe.txt").Rename(testutil.MustJoin(t, b.SB, "stolen.txt"))
+	err := os.Rename(a.SB.Join("data", "safe.txt"), b.SB.Join("stolen.txt"))
+	testutil.WantErr(t, err, boxedpath.ErrCrossSandbox)
+
+	err = os.Rename(a.SB.Join("data", "safe.txt"), boxedpath.Path{})
 	testutil.WantErr(t, err, boxedpath.ErrInvalidPath)
+	err = os.Rename(a.SB.Join("data", "safe.txt"), a.SB.Join("../x"))
+	testutil.WantErr(t, err, boxedpath.ErrEscapesSandbox)
+
+	if _, err := stdos.Stat(a.In("data/safe.txt")); err != nil {
+		t.Fatalf("source file moved: %v", err)
+	}
 }
 
-func TestExistsReportsValidationErrors(t *testing.T) {
+// TestEveryOperationReportsRecordedError checks that no file operation
+// touches the file system for an invalid Path.
+func TestEveryOperationReportsRecordedError(t *testing.T) {
 	f := testutil.NewFixture(t)
-	p := testutil.MustJoin(t, f.SB, "data")
-	if err := os.RemoveAll(f.In("data")); err != nil {
-		t.Fatal(err)
-	}
-	testutil.Symlink(t, f.Outside, f.In("data"))
+	valid := f.SB.Join("data", "safe.txt")
+	when := time.Now()
 
-	ok, err := p.Exists()
-	if ok {
-		t.Fatal("Exists() = true for a path that now escapes")
+	ops := map[string]func(p boxedpath.Path) error{
+		"Open":      func(p boxedpath.Path) error { _, err := os.Open(p); return err },
+		"Create":    func(p boxedpath.Path) error { _, err := os.Create(p); return err },
+		"OpenFile":  func(p boxedpath.Path) error { _, err := os.OpenFile(p, os.O_RDONLY, 0); return err },
+		"ReadFile":  func(p boxedpath.Path) error { _, err := os.ReadFile(p); return err },
+		"WriteFile": func(p boxedpath.Path) error { return os.WriteFile(p, nil, 0o644) },
+		"Stat":      func(p boxedpath.Path) error { _, err := os.Stat(p); return err },
+		"Lstat":     func(p boxedpath.Path) error { _, err := os.Lstat(p); return err },
+		"Mkdir":     func(p boxedpath.Path) error { return os.Mkdir(p, 0o755) },
+		"MkdirAll":  func(p boxedpath.Path) error { return os.MkdirAll(p, 0o755) },
+		"ReadDir":   func(p boxedpath.Path) error { _, err := os.ReadDir(p); return err },
+		"Chmod":     func(p boxedpath.Path) error { return os.Chmod(p, 0o644) },
+		"Chtimes":   func(p boxedpath.Path) error { return os.Chtimes(p, when, when) },
+		"Remove":    func(p boxedpath.Path) error { return os.Remove(p) },
+		"RemoveAll": func(p boxedpath.Path) error { return os.RemoveAll(p) },
+		"Rename":    func(p boxedpath.Path) error { return os.Rename(p, valid) },
 	}
-	testutil.WantErr(t, err, boxedpath.ErrEscapesSandbox)
+	inputs := map[string]struct {
+		path boxedpath.Path
+		want error
+	}{
+		"escaping": {f.SB.Join("../outside/secret.txt"), boxedpath.ErrEscapesSandbox},
+		"invalid":  {f.SB.Join("data", "x\x00"), boxedpath.ErrInvalidPath},
+		"zero":     {boxedpath.Path{}, boxedpath.ErrInvalidPath},
+	}
+	for name, op := range ops {
+		for kind, in := range inputs {
+			t.Run(name+"/"+kind, func(t *testing.T) {
+				testutil.WantErr(t, op(in.path), in.want)
+			})
+		}
+	}
+	if data, _ := stdos.ReadFile(filepath.Join(f.Outside, "secret.txt")); string(data) != "secret" {
+		t.Fatalf("outside file modified: %q", data)
+	}
+	if _, err := stdos.Stat(f.In("data/safe.txt")); err != nil {
+		t.Fatalf("valid rename target damaged: %v", err)
+	}
+}
+
+func TestReexportsAreTheStandardValues(t *testing.T) {
+	if os.ErrNotExist != stdos.ErrNotExist || os.ErrClosed != stdos.ErrClosed {
+		t.Error("error values differ from package os")
+	}
+	if os.Stdout != stdos.Stdout || os.O_CREATE != stdos.O_CREATE || os.ModePerm != stdos.ModePerm {
+		t.Error("re-exported values differ from package os")
+	}
+	t.Setenv("BOXEDPATH_TEST_ENV", "v")
+	if v, ok := os.LookupEnv("BOXEDPATH_TEST_ENV"); !ok || v != "v" || os.Getenv("BOXEDPATH_TEST_ENV") != "v" {
+		t.Error("environment access differs from package os")
+	}
+	_, err := os.ReadFile(boxedpath.Path{})
+	if os.IsNotExist(err) || os.IsExist(err) || os.IsPermission(err) {
+		t.Error("an invalid Path is misreported as a file system error")
+	}
 }

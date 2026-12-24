@@ -22,7 +22,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
-        go: ["1.26.x", "stable"]
+        go: ["1.27.x", "stable"]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
@@ -39,7 +39,7 @@ jobs:
       # Hosted Windows runners are elevated, so the symbolic link tests run
       # there as well as on Linux and macOS.
       - name: Test
-        run: go test -race -count=1 -coverpkg=.,./internal/backend,./internal/lexical,./internal/resolver -coverprofile=coverage.out ./...
+        run: go test -race -count=1 -coverpkg=.,./os,./internal/backend,./internal/core,./internal/lexical,./internal/resolver -coverprofile=coverage.out ./...
 
       - name: Fuzz
         run: go test -run=^$ -fuzz=FuzzJoin -fuzztime=60s ./tests

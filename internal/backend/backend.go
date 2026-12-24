@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"time"
 )
 
 // Backend performs file operations on names relative to a sandbox root.
@@ -27,6 +28,7 @@ type Backend interface {
 	RemoveAll(name string) error
 	Rename(oldname, newname string) error
 	Chmod(name string, mode fs.FileMode) error
+	Chtimes(name string, atime, mtime time.Time) error
 	FS() fs.FS
 	Close() error
 }
@@ -107,6 +109,11 @@ func (d Dir) Rename(oldname, newname string) error {
 // Chmod implements [Backend].
 func (d Dir) Chmod(name string, mode fs.FileMode) error {
 	return maskPath(os.Chmod(d.abs(name), mode), name)
+}
+
+// Chtimes implements [Backend].
+func (d Dir) Chtimes(name string, atime, mtime time.Time) error {
+	return maskPath(os.Chtimes(d.abs(name), atime, mtime), name)
 }
 
 // FS implements [Backend].

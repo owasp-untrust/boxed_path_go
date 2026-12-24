@@ -3,14 +3,20 @@ package tests
 import (
 	"errors"
 	"io/fs"
-	"os"
+	stdos "os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"testing"
 
 	boxedpath "github.com/owasp-untrust/boxed_path_go"
 	"github.com/owasp-untrust/boxed_path_go/internal/testutil"
+	"github.com/owasp-untrust/boxed_path_go/os"
 )
+
+// policies lists every policy; operations must behave alike under all of
+// them when no links are involved.
+var policies = []boxedpath.SymlinkPolicy{boxedpath.Disallow, boxedpath.UncheckedSymlinks}
 
 func TestNewRejectsInvalidRoots(t *testing.T) {
 	dir := t.TempDir()
@@ -87,15 +93,66 @@ func TestNewRelativeRoot(t *testing.T) {
 	}
 	defer sb.Close()
 
-	if err := testutil.MustJoin(t, sb, "f.txt").WriteFile([]byte("x"), 0o644); err != nil {
+	if err := os.WriteFile(sb.Join("", "f.txt"), []byte("x"), 0o644); err != nil {
 		t.Fatalf("WriteFile() error = %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(dir, "box", "f.txt")); err != nil {
+	if _, err := stdos.Stat(filepath.Join(dir, "box", "f.txt")); err != nil {
 		t.Fatalf("file not created inside the root: %v", err)
 	}
 }
 
-func TestOf(t *testing.T) {
+func TestWithSandbox(t *testing.T) {
+	t.Run("closes after use", func(t *testing.T) {
+		f := testutil.NewFixture(t)
+		var kept boxedpath.Path
+		err := boxedpath.WithSandbox(f.Root, func(sb *boxedpath.Sandbox) error {
+			kept = sb.Join("data", "safe.txt")
+			data, err := os.ReadFile(kept)
+			if err == nil && string(data) != "safe" {
+				t.Errorf("ReadFile() = %q, want %q", data, "safe")
+			}
+			return err
+		})
+		if err != nil {
+			t.Fatalf("WithSandbox() error = %v", err)
+		}
+		if _, err := os.ReadFile(kept); !errors.Is(err, os.ErrClosed) {
+			t.Fatalf("ReadFile() after WithSandbox error = %v, want %v", err, os.ErrClosed)
+		}
+	})
+
+	t.Run("returns the callback error", func(t *testing.T) {
+		f := testutil.NewFixture(t)
+		want := errors.New("callback failed")
+		err := boxedpath.WithSandbox(f.Root, func(*boxedpath.Sandbox) error { return want })
+		if !errors.Is(err, want) {
+			t.Fatalf("WithSandbox() error = %v, want %v", err, want)
+		}
+	})
+
+	t.Run("returns the New error without calling back", func(t *testing.T) {
+		err := boxedpath.WithSandbox(filepath.Join(t.TempDir(), "missing"), func(*boxedpath.Sandbox) error {
+			t.Fatal("callback called for a missing root")
+			return nil
+		})
+		testutil.WantErr(t, err, fs.ErrNotExist)
+	})
+
+	t.Run("passes options", func(t *testing.T) {
+		f := testutil.NewFixture(t)
+		err := boxedpath.WithSandbox(f.Root, func(sb *boxedpath.Sandbox) error {
+			if sb.MaxLinkFollows() != 7 {
+				t.Errorf("MaxLinkFollows() = %d, want 7", sb.MaxLinkFollows())
+			}
+			return nil
+		}, boxedpath.WithMaxLinkFollows(7))
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestAbsoluteStringInput(t *testing.T) {
 	f := testutil.NewFixture(t)
 
 	tests := []struct {
@@ -104,37 +161,34 @@ func TestOf(t *testing.T) {
 		wantRel string
 		wantErr error
 	}{
-		{"relative", "data/safe.txt", filepath.FromSlash("data/safe.txt"), nil},
-		{"absolute inside", f.In("data/safe.txt"), filepath.FromSlash("data/safe.txt"), nil},
+		{"relative", "data/safe.txt", "data/safe.txt", nil},
+		{"absolute inside", f.In("data/safe.txt"), "data/safe.txt", nil},
 		{"absolute root", f.Root, ".", nil},
-		{"absolute with inner dot-dot", f.In("data/../data/safe.txt"), filepath.FromSlash("data/safe.txt"), nil},
+		{"absolute with inner dot-dot", f.In("data/../data/safe.txt"), "data/safe.txt", nil},
 		{"absolute outside", filepath.Join(f.Outside, "secret.txt"), "", boxedpath.ErrEscapesSandbox},
 		{"absolute escaping dot-dot", f.In("../outside/secret.txt"), "", boxedpath.ErrEscapesSandbox},
 		{"absolute prefix confusion", f.Root + "_evil", "", boxedpath.ErrEscapesSandbox},
 		{"relative traversal", "../outside/secret.txt", "", boxedpath.ErrEscapesSandbox},
-		{"empty", "", "", boxedpath.ErrInvalidPath},
+		{"empty is the root", "", ".", nil},
 		{"nul byte", "data/safe.txt\x00.png", "", boxedpath.ErrInvalidPath},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			p, err := f.SB.Of(tt.input)
+			p := f.SB.Clean(tt.input)
 			if tt.wantErr != nil {
-				testutil.WantErr(t, err, tt.wantErr)
+				testutil.WantErr(t, p.Err(), tt.wantErr)
 				return
 			}
-			if err != nil {
-				t.Fatalf("Of(%q) error = %v", tt.input, err)
-			}
-			if got := p.Rel(); got != tt.wantRel {
-				t.Errorf("Of(%q).Rel() = %q, want %q", tt.input, got, tt.wantRel)
+			if got, want := testutil.Rel(t, p), filepath.FromSlash(tt.wantRel); got != want {
+				t.Errorf("Clean(%q) = %q, want %q", tt.input, got, want)
 			}
 		})
 	}
 }
 
-func TestOfAcceptsUnresolvedRootForm(t *testing.T) {
-	// A root given through a symbolic link must still accept absolute
-	// paths spelled with that link.
+func TestAbsoluteInputThroughLinkedRoot(t *testing.T) {
+	// A root given through a symbolic link must accept absolute paths
+	// spelled through the link as well as physical ones.
 	base := testutil.RealPath(t, t.TempDir())
 	real := filepath.Join(base, "real")
 	testutil.MustMkdirAll(t, real)
@@ -148,35 +202,31 @@ func TestOfAcceptsUnresolvedRootForm(t *testing.T) {
 	defer sb.Close()
 
 	for _, abs := range []string{filepath.Join(link, "f"), filepath.Join(real, "f")} {
-		p, err := sb.Of(abs)
-		if err != nil {
-			t.Fatalf("Of(%q) error = %v", abs, err)
-		}
-		if p.Rel() != "f" {
-			t.Errorf("Of(%q).Rel() = %q, want %q", abs, p.Rel(), "f")
+		if got := testutil.Rel(t, sb.Join(abs)); got != "f" {
+			t.Errorf("Join(%q) = %q, want %q", abs, got, "f")
 		}
 	}
 }
 
-func TestOfRejectsWindowsRootedForms(t *testing.T) {
+func TestWindowsRootedStringsAreRejected(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("rooted-but-not-absolute paths exist only on Windows")
 	}
 	f := testutil.NewFixture(t)
 	for _, input := range []string{`\Windows\win.ini`, `C:Windows`, `\\?\C:\Windows`, `\\server\share\x`} {
 		t.Run(input, func(t *testing.T) {
-			if _, err := f.SB.Of(input); err == nil {
-				t.Fatalf("Of(%q) succeeded, want error", input)
+			if f.SB.Join(input).Err() == nil {
+				t.Fatalf("Join(%q) is valid, want error", input)
 			}
 		})
 	}
 }
 
 func TestCloseIsIdempotentAndDisablesIO(t *testing.T) {
-	for _, policy := range []boxedpath.SymlinkPolicy{boxedpath.Disallow, boxedpath.UncheckedSymlinks} {
+	for _, policy := range policies {
 		t.Run(policy.String(), func(t *testing.T) {
 			f := testutil.NewFixture(t, boxedpath.WithSymlinkPolicy(policy))
-			p := testutil.MustJoin(t, f.SB, "data", "safe.txt")
+			p := f.SB.Join("data", "safe.txt")
 
 			if err := f.SB.Close(); err != nil {
 				t.Fatalf("Close() error = %v", err)
@@ -184,8 +234,12 @@ func TestCloseIsIdempotentAndDisablesIO(t *testing.T) {
 			if err := f.SB.Close(); err != nil {
 				t.Fatalf("second Close() error = %v", err)
 			}
-			if _, err := p.ReadFile(); !errors.Is(err, os.ErrClosed) {
-				t.Fatalf("ReadFile() after Close error = %v, want %v", err, os.ErrClosed)
+			_, err := os.ReadFile(p)
+			testutil.WantErr(t, err, os.ErrClosed)
+
+			// Path manipulation is lexical and keeps working.
+			if q := f.SB.Dir(p); q.Err() != nil {
+				t.Fatalf("Dir() after Close error = %v", q.Err())
 			}
 		})
 	}
@@ -205,7 +259,7 @@ func TestSymlinkPolicyString(t *testing.T) {
 }
 
 func TestFS(t *testing.T) {
-	for _, policy := range []boxedpath.SymlinkPolicy{boxedpath.Disallow, boxedpath.UncheckedSymlinks} {
+	for _, policy := range policies {
 		t.Run(policy.String(), func(t *testing.T) {
 			f := testutil.NewFixture(t, boxedpath.WithSymlinkPolicy(policy))
 			fsys := f.SB.FS()
@@ -217,19 +271,88 @@ func TestFS(t *testing.T) {
 			if _, err := fs.ReadFile(fsys, "../outside/secret.txt"); err == nil {
 				t.Fatal("ReadFile escaped the sandbox")
 			}
+		})
+	}
+}
+
+func TestWalkDir(t *testing.T) {
+	for _, policy := range policies {
+		t.Run(policy.String(), func(t *testing.T) {
+			f := testutil.NewFixture(t, boxedpath.WithSymlinkPolicy(policy))
+			testutil.MustMkdirAll(t, f.In("data/sub/skipped"))
+			testutil.MustWriteFile(t, f.In("data/sub/skipped/x"), "x")
 
 			var walked []string
-			err = fs.WalkDir(fsys, ".", func(name string, _ fs.DirEntry, err error) error {
-				walked = append(walked, name)
-				return err
+			err := f.SB.WalkDir(f.SB.Root(), func(p boxedpath.Path, d fs.DirEntry, err error) error {
+				if err != nil {
+					return err
+				}
+				if p.Sandbox() != f.SB {
+					t.Errorf("walked Path %v belongs to another sandbox", p)
+				}
+				walked = append(walked, p.String())
+				if f.SB.Base(p) == "skipped" {
+					return fs.SkipDir
+				}
+				return nil
 			})
 			if err != nil {
-				t.Fatalf("WalkDir error = %v", err)
+				t.Fatalf("WalkDir() error = %v", err)
 			}
-			want := []string{".", "data", "data/safe.txt"}
-			if len(walked) != len(want) {
+			want := []string{
+				"[SANDBOX_ROOT]",
+				"[SANDBOX_ROOT]/data",
+				"[SANDBOX_ROOT]/data/safe.txt",
+				"[SANDBOX_ROOT]/data/sub",
+				"[SANDBOX_ROOT]/data/sub/skipped",
+			}
+			if !slices.Equal(walked, want) {
 				t.Fatalf("WalkDir visited %q, want %q", walked, want)
 			}
 		})
 	}
+}
+
+func TestWalkDirFromSubdirectoryString(t *testing.T) {
+	f := testutil.NewFixture(t)
+	var walked []string
+	err := f.SB.WalkDir("data", func(p boxedpath.Path, _ fs.DirEntry, err error) error {
+		walked = append(walked, p.String())
+		return err
+	})
+	if err != nil {
+		t.Fatalf("WalkDir() error = %v", err)
+	}
+	if want := []string{"[SANDBOX_ROOT]/data", "[SANDBOX_ROOT]/data/safe.txt"}; !slices.Equal(walked, want) {
+		t.Fatalf("WalkDir visited %q, want %q", walked, want)
+	}
+}
+
+func TestWalkDirKeepsSpellingThroughLink(t *testing.T) {
+	f := testutil.NewFixture(t)
+	testutil.Symlink(t, "data", f.In("alias"))
+
+	var walked []string
+	err := f.SB.WalkDir("alias", func(p boxedpath.Path, _ fs.DirEntry, err error) error {
+		walked = append(walked, p.String())
+		return err
+	})
+	if err != nil {
+		t.Fatalf("WalkDir() error = %v", err)
+	}
+	if want := []string{"[SANDBOX_ROOT]/alias", "[SANDBOX_ROOT]/alias/safe.txt"}; !slices.Equal(walked, want) {
+		t.Fatalf("WalkDir visited %q, want %q", walked, want)
+	}
+}
+
+func TestWalkDirRejectsInvalidAndEscapingRoots(t *testing.T) {
+	f := testutil.NewFixture(t)
+	noCall := func(boxedpath.Path, fs.DirEntry, error) error {
+		t.Fatal("WalkDir called fn for a rejected root")
+		return nil
+	}
+	testutil.WantErr(t, f.SB.WalkDir("../outside", noCall), boxedpath.ErrEscapesSandbox)
+
+	testutil.Symlink(t, f.Outside, f.In("evil"))
+	testutil.WantErr(t, f.SB.WalkDir("evil", noCall), boxedpath.ErrEscapesSandbox)
 }

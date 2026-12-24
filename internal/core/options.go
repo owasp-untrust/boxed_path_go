@@ -1,11 +1,11 @@
-package boxedpath
+package core
 
 import (
 	"errors"
 	"strconv"
 )
 
-// SymlinkPolicy controls how a [Sandbox] treats symbolic links.
+// SymlinkPolicy controls how a Sandbox treats symbolic links.
 type SymlinkPolicy int
 
 const (
@@ -40,7 +40,7 @@ func (p SymlinkPolicy) String() string {
 // of Linux.
 const DefaultMaxLinkFollows = 40
 
-// config holds the settings assembled from [Option] values.
+// config holds the settings assembled from Option values.
 type config struct {
 	policy         SymlinkPolicy
 	maxLinkFollows int
@@ -53,7 +53,7 @@ func defaultConfig() config {
 	}
 }
 
-// Option configures a [Sandbox] created by [New].
+// Option configures a Sandbox created by [New].
 type Option func(*config) error
 
 // WithSymlinkPolicy sets the symbolic link policy. The default is

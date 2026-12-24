@@ -29,34 +29,60 @@ configuration face:
 filepath.Join("/srv/uploads", "../../etc/passwd") // "/etc/passwd"
 ```
 
+Go's [`os.Root`](https://pkg.go.dev/os#Root) confines individual file
+operations, but paths remain plain strings: nothing in the type system tells a
+confined path from an unconfined one, so nothing stops a string built with
+`filepath.Join` from reaching `os.ReadFile`.
+
 ## The Solution
 
-- **`Sandbox`** designates a trusted root directory and the symbolic link policy.
-- **`Path`** is an immutable value that is guaranteed to lie inside its sandbox.
-  Every operation that derives a new `Path` validates it, and every file
-  operation validates it again at the moment of use.
+BoxedPath is a **typed** abstraction over Go's file system API. It is made of
+two packages that replace the two standard ones:
 
-Under the default `Disallow` policy, validation happens in two layers:
+| Standard library | BoxedPath                                   | Role                                  |
+|------------------|---------------------------------------------|---------------------------------------|
+| `path/filepath`  | a `*boxedpath.Sandbox` value                | Build and manipulate paths            |
+| `os`             | `github.com/owasp-untrust/boxed_path_go/os` | Perform file operations on those paths |
 
-1. The package resolves every symbolic link component by component, as the
-   kernel would, and fails as soon as one leads outside the root or more than
-   `MaxLinkFollows` links have been followed.
-2. The file operation itself runs through Go's [`os.Root`](https://pkg.go.dev/os#Root),
-   so the kernel enforces the boundary again during the system call. A link
-   swapped in after validation still cannot lead outside.
+- **`Sandbox`** designates a trusted root directory. Its methods take the
+  place of the `filepath` package qualifier: `filepath.Join(root, name)`
+  becomes `sb.Join(root, name)`, `filepath.Dir(p)` becomes `sb.Dir(p)`.
+- **`Path`** is an immutable path bound to exactly one sandbox. Paths can only
+  be obtained from a sandbox, never converted from a string.
+- **`boxed_path_go/os`** declares `package os` and offers `ReadFile`,
+  `WriteFile`, `MkdirAll` and the rest with their standard names and
+  signatures, except that they accept only a `Path`. Switching the import makes
+  any remaining unconfined string path a **compile-time error**.
+
+Enforcement is layered:
+
+1. **At construction**, lexically: path manipulation never fails, exactly like
+   `filepath`, but a `..` that climbs out, an absolute element, or a NUL byte is
+   detected immediately and recorded in the `Path`. An invalid `Path` stays
+   invalid through every further manipulation.
+2. **At use**, physically: every file operation first reports a recorded error,
+   then resolves every symbolic link component by component, as the kernel
+   would, and fails as soon as one leads outside the root.
+3. **During the system call**: the operation runs through the sandbox's
+   `os.Root`, so the kernel enforces the boundary again. A link swapped in
+   after validation still cannot lead outside.
 
 ## Key Features
 
+- Drop-in replacement for the standard `os` file functions: mostly an import change.
+- `Sandbox` methods accept both `Path` and `string` (generic methods, Go 1.27).
+- Lazy error reporting: no extra error handling compared to `filepath`.
 - Blocks `..` traversal, absolute and rooted elements, and NUL bytes.
 - On Windows, also blocks drive-relative paths (`C:x`), UNC paths, alternate
   data streams (`file:stream`) and reserved device names (`NUL`, `COM1`, ...).
   Directory junctions are resolved like symbolic links.
 - Resolves symlinks with a configurable limit, which stops link bombs and cycles.
 - Race-resistant file I/O through `os.Root`.
-- Integrates with `io/fs` (`fs.WalkDir`, `fs.Glob`, `http.FS`, ...).
+- Multiple independent sandboxes; Paths of one cannot be used with another.
+- Integrates with `io/fs` (`fs.Glob`, `http.FS`, ...) and offers `sb.WalkDir`.
 - Does not reveal the host's directory layout: `Path.String()` prints
   `[SANDBOX_ROOT]/a/b.txt`, and errors name files only by their
-  sandbox-relative path.
+  sandbox-relative path. No public API returns a host path.
 - Uses only the standard library and has no dependencies.
 
 ## Installation
@@ -65,12 +91,15 @@ Under the default `Disallow` policy, validation happens in two layers:
 go get github.com/owasp-untrust/boxed_path_go
 ```
 
-Requires Go 1.26 or later.
+Requires Go 1.27 or later (for generic methods).
 
 ## Usage
 
 ```go
-import boxedpath "github.com/owasp-untrust/boxed_path_go"
+import (
+	boxedpath "github.com/owasp-untrust/boxed_path_go"
+	"github.com/owasp-untrust/boxed_path_go/os"
+)
 
 sb, err := boxedpath.New("/srv/uploads")
 if err != nil {
@@ -78,47 +107,109 @@ if err != nil {
 }
 defer sb.Close()
 
-// Untrusted input goes through Join (relative) or Of (relative or absolute).
-p, err := sb.Join("users", userName, fileName)
-if errors.Is(err, boxedpath.ErrEscapesSandbox) {
-	return fmt.Errorf("rejected %q: %w", fileName, err)
-}
-if err != nil {
-	return err
-}
+// Untrusted input. Building the Path never fails...
+p := sb.Join(sb.Root(), "users", userName, fileName)
 
-if err := p.Parent().MkdirAll(0o750); err != nil {
-	return err
+// ...problems are reported by the file operations, like any I/O error.
+if err := os.MkdirAll(sb.Dir(p), 0o750); err != nil {
+	return err // wraps boxedpath.ErrEscapesSandbox for "../../etc/passwd"
 }
-if err := p.WriteFile(data, 0o640); err != nil {
+if err := os.WriteFile(p, data, 0o640); err != nil {
 	return err
 }
 log.Printf("stored %v", p) // stored [SANDBOX_ROOT]/users/alice/photo.jpg
 ```
 
-### File operations
+To reject bad input early, for example with `400 Bad Request` before reading a
+request body, check `p.Err()`.
 
-`Path` mirrors the `os` package:
+### Strings and Paths
 
-| `os` / `filepath`          | `boxedpath.Path`         |
-|----------------------------|--------------------------|
-| `os.Open(name)`            | `p.Open()`               |
-| `os.Create(name)`          | `p.Create()`             |
-| `os.OpenFile(name, f, m)`  | `p.OpenFile(f, m)`       |
-| `os.ReadFile(name)`        | `p.ReadFile()`           |
-| `os.WriteFile(name, d, m)` | `p.WriteFile(d, m)`      |
-| `os.Stat` / `os.Lstat`     | `p.Stat()` / `p.Lstat()` |
-| `os.Mkdir` / `os.MkdirAll` | `p.Mkdir(m)` / `p.MkdirAll(m)` |
-| `os.ReadDir(name)`         | `p.ReadDir()`            |
-| `os.Remove` / `os.RemoveAll` | `p.Remove()` / `p.RemoveAll()` |
-| `os.Rename(a, b)`          | `a.Rename(b)`            |
-| `os.Chmod(name, m)`        | `p.Chmod(m)`             |
-| `filepath.Join(base, e...)`| `p.Join(e...)`           |
-| `filepath.Dir` / `Base` / `Ext` | `p.Parent()` / `p.Base()` / `p.Ext()` |
-| `os.DirFS(root)`           | `sb.FS()`                |
+Every `Sandbox` path method accepts a `Path` of that sandbox or a `string`:
 
-`Remove`, `RemoveAll` and `Rename` act on a symbolic link itself, never on its
-target, and refuse to act on the sandbox root (`ErrSandboxRoot`).
+```go
+img := sb.Join("images", "photo.jpg")   // string base, relative to the root
+img  = sb.Join(sb.Root(), "images/photo.jpg")
+img  = sb.Join("/srv/uploads/images", "photo.jpg") // absolute: must be inside
+dir := sb.Dir(img)                      // Path
+dir  = sb.Dir("images/photo.jpg")       // Path
+```
+
+Strings are always interpreted relative to the sandbox root, never relative to
+the working directory. Only the first argument of `Join` may be a `Path`; the
+remaining elements are strings.
+
+### Path manipulation: `path/filepath` → `Sandbox`
+
+| `path/filepath`                | `Sandbox`                    | Result            |
+|--------------------------------|------------------------------|-------------------|
+| `filepath.Join(base, elem...)` | `sb.Join(base, elem...)`     | `Path`            |
+| `filepath.Clean(p)`            | `sb.Clean(p)`                | `Path`            |
+| `filepath.Dir(p)`              | `sb.Dir(p)`                  | `Path`            |
+| `filepath.Split(p)`            | `sb.Split(p)`                | `Path`, `string`  |
+| `filepath.Base(p)`             | `sb.Base(p)`                 | `string`          |
+| `filepath.Ext(p)`              | `sb.Ext(p)`                  | `string`          |
+| `filepath.Rel(base, target)`   | `sb.Rel(base, target)`       | `string`, `error` |
+| `filepath.WalkDir(root, fn)`   | `sb.WalkDir(root, fn)`       | `error`           |
+| `os.DirFS(root)`               | `sb.FS()`                    | `fs.FS`           |
+
+Operations that designate a location return a `Path`; those that return a name
+component or a relative expression (`Base`, `Ext`, `Rel`) return a `string`.
+The directory of the root is the root itself, so `Dir` can never leave the
+sandbox.
+
+### File operations: `os` → `boxed_path_go/os`
+
+Same names, same signatures, `Path` instead of `string`:
+
+`Open`, `Create`, `OpenFile`, `ReadFile`, `WriteFile`, `Stat`, `Lstat`,
+`Mkdir`, `MkdirAll`, `ReadDir`, `Chmod`, `Chtimes`, `Remove`, `RemoveAll`,
+`Rename`.
+
+The package also re-exports what file-handling code commonly needs from the
+standard package, as the same values: `File`, `FileInfo`, `FileMode`,
+`DirEntry`, `PathError`, `LinkError`, the `O_*` flags, the `Mode*` bits,
+`ErrNotExist` and the other error values, `IsExist`, `IsNotExist`,
+`IsPermission`, `Stdin`, `Stdout`, `Stderr`, `Getenv`, `LookupEnv` and `Exit`.
+For anything else, import the standard package under another name
+(`import stdos "os"`).
+
+`Lstat`, `Remove`, `RemoveAll` and `Rename` act on a symbolic link itself,
+never on its target, and `Remove`, `RemoveAll` and `Rename` refuse to act on
+the sandbox root (`ErrSandboxRoot`). `Rename` refuses to move a file between
+sandboxes (`ErrCrossSandbox`).
+
+### Lifecycle
+
+A sandbox must be created explicitly; there is no default or global one. Under
+the default policy it holds an open directory handle (file descriptor on Unix,
+handle on Windows, where it also prevents the root from being renamed or
+deleted), so it must be closed:
+
+```go
+// Application-wide: create at start-up, share across goroutines, close at shutdown.
+sb, err := boxedpath.New(root)
+if err != nil {
+	return err
+}
+defer sb.Close()
+
+// Scoped: WithSandbox closes the sandbox when the function returns.
+err := boxedpath.WithSandbox(root, func(sb *boxedpath.Sandbox) error {
+	return os.WriteFile(sb.Join("", "report.txt"), data, 0o640)
+})
+```
+
+`New` can fail: the root may not exist, may not be a directory, or may not be
+openable (permissions, descriptor exhaustion). After `Close`, path manipulation
+still works, but every file operation fails with `os.ErrClosed`.
+
+Any number of sandboxes may coexist, each a separate security boundary:
+
+```go
+uploads, err := boxedpath.New("/data/uploads")
+reports, err := boxedpath.New("/data/reports")
+```
 
 ### Errors
 
@@ -128,47 +219,59 @@ Sandbox failures are `*boxedpath.Error` values that wrap a sentinel:
 |---------------------|-----------------------------------------------------------|
 | `ErrEscapesSandbox` | The path resolves, lexically or through a link, outside the sandbox. |
 | `ErrSymlinkLimit`   | More than `MaxLinkFollows` links were followed.            |
-| `ErrInvalidPath`    | NUL byte, absolute element, reserved Windows name, and so on. |
+| `ErrInvalidPath`    | NUL byte, absolute element, reserved Windows name, zero `Path`, and so on. |
+| `ErrCrossSandbox`   | A `Path` used with a sandbox it does not belong to.         |
 | `ErrSandboxRoot`    | Remove or rename of the sandbox root.                      |
 
-Errors from the operating system (for example `fs.ErrNotExist`) are passed
+Errors from the operating system (for example `os.ErrNotExist`) are passed
 through unchanged and can be tested with `errors.Is` as usual.
 
-### Escape hatches
+### No escape hatch for application code
 
-Some APIs accept only a string path. Two explicitly named methods exist for
-them:
-
-- `p.ValidateAndExpose()` re-validates and returns the physical host path. Use
-  it immediately and never store it: it is outside the package's protection.
-- `p.UnsafeString()` returns the host path without validation, for diagnostics
-  only.
+No public method returns the host path behind a `Path`. The privileged
+operations (handing out the sandbox's `os.Root` together with the resolved
+name, and `DangerouslyExposeUnderlyingPathString`) live in the module's
+`internal/core` package. They are plain functions rather than methods, so the
+public type aliases do not carry them, and Go's `internal` rule makes importing
+them a build error for every package outside this module. To hand a file to an
+API that needs a string, open it with `os.Open` and pass the `*os.File`.
 
 ## Migration from `os` and `path/filepath`
 
 **Before:**
 
 ```go
-base := "/srv/uploads"
-name := filepath.Join(base, r.URL.Query().Get("file")) // traversal!
+import (
+	"os"
+	"path/filepath"
+)
+
+name := filepath.Join(root, r.PathValue("name")) // traversal!
 data, err := os.ReadFile(name)
 ```
 
 **After:**
 
 ```go
-sb, err := boxedpath.New("/srv/uploads") // once, at start-up
+import (
+	boxedpath "github.com/owasp-untrust/boxed_path_go"
+	"github.com/owasp-untrust/boxed_path_go/os"
+)
+
+sb, err := boxedpath.New(root) // once, at start-up; defer sb.Close()
 // ...
-p, err := sb.Join(r.URL.Query().Get("file"))
-if err != nil {
-	http.Error(w, "invalid file name", http.StatusBadRequest)
-	return
-}
-data, err := p.ReadFile()
+name := sb.Join(root, r.PathValue("name")) // root may stay the absolute string
+data, err := os.ReadFile(name)
 ```
 
-Code that already builds absolute paths can use `sb.Of(absPath)`, which
-accepts them only when they lie inside the sandbox.
+| Step                     | Standard Go                  | BoxedPath                         |
+|--------------------------|------------------------------|-----------------------------------|
+| Imports                  | `"path/filepath"`, `"os"`    | `boxedpath "…/boxed_path_go"`, `"…/boxed_path_go/os"` |
+| Initialization           | none                         | `sb, err := boxedpath.New(root)`  |
+| Cleanup                  | none                         | `defer sb.Close()`                |
+| Join                     | `filepath.Join(root, name)`  | `sb.Join(root, name)`             |
+| Parent                   | `filepath.Dir(p)`            | `sb.Dir(p)`                       |
+| Read, write, create dirs | `os.ReadFile(p)` …           | `os.ReadFile(p)` … (unchanged)    |
 
 ## Advanced Configuration
 
@@ -184,21 +287,37 @@ sb, err := boxedpath.New(root, boxedpath.WithMaxLinkFollows(5))
 sb, err := boxedpath.New(root, boxedpath.WithSymlinkPolicy(boxedpath.UncheckedSymlinks))
 ```
 
+## Build Gates
+
+The type system already rules out passing a string to the replacement `os`
+package. A build gate (a static analyzer in CI) can close the remaining gaps:
+
+- forbid importing the standard `os` and `path/filepath` file functions outside
+  designated infrastructure code;
+- require the error from `boxedpath.New` to be checked and `defer sb.Close()`
+  to follow it, or `WithSandbox` to be used;
+- confine use of `internal/core`'s privileged functions to the `os` package of
+  this module.
+
 ## Cross-Language API Map
 
 | Concept                 | Go                        | C#                           | Java                    | Python                            |
 |-------------------------|---------------------------|------------------------------|-------------------------|-----------------------------------|
 | Create sandbox          | `boxedpath.New(root)`     | `PathSandbox.BoxRoot(root)`  | `PathSandbox.boxroot(root)` | `PathSandbox(root)`           |
-| Path from input         | `sb.Join(..)` / `sb.Of(..)` | `sandbox.Of(..)`           | `sandbox.of(..)`        | `sandbox / ..`                    |
-| Join                    | `p.Join(..)`              | `p.Combine(..)`              | `p.resolve(..)`         | `p / ..`                          |
+| Path from input         | `sb.Join(base, ..)`       | `sandbox.Of(..)`             | `sandbox.of(..)`        | `sandbox / ..`                    |
+| Parent                  | `sb.Dir(p)`               | `p.Parent`                   | `p.getParent()`         | `p.parent`                        |
+| File operations         | `os.ReadFile(p)` (`boxed_path_go/os`) | `BoxedFile.ReadAllText(p)` | `Files.readString(p)` (NIO provider) | `p.open()`       |
 | Symlink policy          | `Disallow` / `UncheckedSymlinks` | `DISALLOW` / `UNCHECKED_SYMLINKS` | same as C#   | n/a                               |
 | Link-follow limit       | `WithMaxLinkFollows(n)`   | `maxLinkFollows`             | n/a                     | n/a                               |
-| Exposed host path       | `p.ValidateAndExpose()`   | `p.ValidateAndExpose()`      | n/a                     | `p.insecure_unrestrained_realpath()` |
+| Exposed host path       | internal only             | `p.ValidateAndExpose()`      | n/a                     | `p.insecure_unrestrained_realpath()` |
 
 ## Security Model and Limitations
 
 - The sandbox root is trusted. Links in the root path itself are resolved
   once, when the sandbox is created.
+- A `Path` is a sandbox-bound path *expression*, not a validated location:
+  symbolic links are checked when it is used, because the file system can
+  change between construction and use.
 - `..` in caller input is handled lexically (`a/link/../b` means `a/b`), as
   in `filepath.Join`. `..` inside a link's target is handled physically,
   as the kernel would.
@@ -207,9 +326,8 @@ sb, err := boxedpath.New(root, boxedpath.WithSymlinkPolicy(boxedpath.UncheckedSy
 - Hard links cannot be detected, because a hard link is indistinguishable
   from the file itself. Do not let untrusted parties create hard links inside
   the sandbox.
-- A `Path` whose links lead outside the sandbox cannot be created, so such a
-  link can be removed only by removing a directory that contains it
-  (`RemoveAll` never follows links).
+- A `*os.File` returned by `os.Open` is an ordinary standard-library file;
+  what is done with it afterwards is outside the sandbox's control.
 
 ## Example
 
@@ -219,19 +337,19 @@ file names from untrusted clients:
 ```sh
 go run ./examples/safeserve -root ./data
 curl -T notes.txt localhost:8080/files/notes.txt               # 201 Created
-curl --path-as-is localhost:8080/files/../../etc/passwd         # 400 Bad Request
+curl localhost:8080/files/..%2f..%2fetc%2fpasswd               # 403 Forbidden
 ```
 
 ## Project Layout
 
 ```text
 .
-├── doc.go, errors.go, options.go   Package documentation, errors, options
-├── sandbox.go                      Sandbox: creation, Join, Of, FS, Close
-├── path.go                         Path: lexical operations and escape hatches
-├── file.go                         Path: file operations
+├── doc.go                          Package documentation
+├── boxedpath.go                    Public API: type aliases, New, WithSandbox, options, errors
 ├── example_test.go                 Examples shown on pkg.go.dev
+├── os/                             package os: sandboxed replacement for the standard os
 ├── internal/
+│   ├── core/                       Sandbox and Path, filepath-style methods, privileged access
 │   ├── lexical/                    Pure string predicates (rooted, escapes, within)
 │   ├── resolver/                   Component-by-component symlink resolution
 │   ├── backend/                    File operation backends (os.Root and plain os)
@@ -241,8 +359,8 @@ curl --path-as-is localhost:8080/files/../../etc/passwd         # 400 Bad Reques
 └── .github/workflows/ci.yml        Linux, macOS and Windows CI
 ```
 
-Only the root package is public. Everything under `internal/` can be changed
-without breaking users.
+Only the root package and `os` are public. Everything under `internal/` can be
+changed without breaking users, and cannot be imported by them.
 
 ## Development
 

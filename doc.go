@@ -14,24 +14,30 @@
 // Even a lexically clean path can escape through a symbolic link that an
 // attacker planted inside the directory, and a path that was checked can be
 // swapped for a link before it is used (a time-of-check/time-of-use race).
+// [os.Root] confines single operations, but its paths are still strings,
+// indistinguishable from unconfined ones.
 //
 // # The solution
 //
-// A [Sandbox] designates a trusted root directory. Every [Path] obtained
-// from it is guaranteed, at creation, to lie inside that root:
+// BoxedPath replaces the two standard packages involved:
 //
-//   - Lexically: after cleaning, the path never climbs above the root and is
-//     never absolute. On Windows, reserved device names (NUL, COM1, ...) and
-//     names containing ':' (alternate data streams) are rejected too.
-//   - Physically, under the default [Disallow] policy: every symbolic link
-//     along the path is resolved component by component, and the walk fails
-//     as soon as a link leads outside the root or more than
-//     [Sandbox.MaxLinkFollows] links have been followed.
+//   - A [Sandbox] takes the place of [path/filepath]. It designates a trusted
+//     root directory, and its methods build and manipulate [Path] values:
+//     filepath.Join(root, name) becomes sb.Join(root, name), and
+//     filepath.Dir(p) becomes sb.Dir(p). They accept Paths and strings alike
+//     (see [PathInput]).
+//   - Package [github.com/owasp-untrust/boxed_path_go/os], whose package name
+//     is os, takes the place of [os] for file operations. Its functions keep
+//     their standard names and signatures but accept only a Path, so after
+//     switching the import an unconfined string path no longer compiles.
 //
-// Validation is repeated before every file operation, and under [Disallow]
-// the operation itself is carried out through an [os.Root], so the kernel
-// enforces the boundary at the moment of access. That closes the race
-// between check and use.
+// Like filepath, path manipulation is lexical and never fails. A problem
+// such as a ".." that climbs out of the sandbox is detected at once and
+// recorded in the Path, which stays invalid through further manipulation;
+// it is reported by Path.Err and by every file operation. Each file
+// operation then resolves symbolic links component by component and, under
+// the default [Disallow] policy, performs the access through an [os.Root],
+// so the kernel enforces the boundary at the moment of access.
 //
 // # Usage
 //
@@ -41,23 +47,33 @@
 //	}
 //	defer sb.Close()
 //
-//	p, err := sb.Join(userSuppliedName) // fails for "../../etc/passwd"
-//	if err != nil {
-//		return err
+//	p := sb.Join(sb.Root(), userSuppliedName)
+//	if err := os.MkdirAll(sb.Dir(p), 0o750); err != nil {
+//		return err // wraps ErrEscapesSandbox for "../../etc/passwd"
 //	}
-//	data, err := p.ReadFile()
+//	return os.WriteFile(p, data, 0o640)
 //
 // Failures caused by the sandbox are reported as [*Error] values that wrap
 // one of the sentinel errors [ErrEscapesSandbox], [ErrSymlinkLimit],
-// [ErrInvalidPath] or [ErrSandboxRoot]; test for them with [errors.Is].
+// [ErrInvalidPath], [ErrCrossSandbox] or [ErrSandboxRoot]; test for them
+// with [errors.Is].
+//
+// # Lifecycle
+//
+// There is no default sandbox: each security boundary is created
+// explicitly, and any number may coexist. A Sandbox holds an open directory
+// handle and must be closed, either with Close or by using [WithSandbox].
+// Every Path belongs to exactly one sandbox, and operations refuse to mix
+// sandboxes ([ErrCrossSandbox]).
 //
 // # Information hiding
 //
 // A Path's String method masks the sandbox location ("[SANDBOX_ROOT]/a/b"),
 // and errors name files only by their sandbox-relative path, so neither
 // discloses the host's directory layout when logged or returned to a
-// client. Host paths are available only through the explicitly named
-// [Path.ValidateAndExpose] and [Path.UnsafeString].
+// client. No public API returns a host path; the privileged access used by
+// the os package lives in an internal package that code outside this module
+// cannot import.
 //
 // # Limitations
 //

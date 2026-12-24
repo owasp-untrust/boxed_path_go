@@ -1,6 +1,7 @@
 package tests
 
 import (
+	"errors"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -9,9 +10,10 @@ import (
 
 	boxedpath "github.com/owasp-untrust/boxed_path_go"
 	"github.com/owasp-untrust/boxed_path_go/internal/testutil"
+	"github.com/owasp-untrust/boxed_path_go/os"
 )
 
-func TestJoinRejectsTraversal(t *testing.T) {
+func TestJoinRecordsTraversal(t *testing.T) {
 	f := testutil.NewFixture(t)
 
 	tests := []struct {
@@ -28,13 +30,17 @@ func TestJoinRejectsTraversal(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, err := f.SB.Join(tt.elem...)
+			p := f.SB.Join(f.SB.Root(), tt.elem...)
+			testutil.WantErr(t, p.Err(), boxedpath.ErrEscapesSandbox)
+
+			// The recorded error is what every file operation reports.
+			_, err := os.ReadFile(p)
 			testutil.WantErr(t, err, boxedpath.ErrEscapesSandbox)
 		})
 	}
 }
 
-func TestJoinRejectsInvalidElements(t *testing.T) {
+func TestJoinRecordsInvalidElements(t *testing.T) {
 	f := testutil.NewFixture(t)
 
 	tests := []struct {
@@ -60,8 +66,7 @@ func TestJoinRejectsInvalidElements(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, err := f.SB.Join(tt.elem...)
-			testutil.WantErr(t, err, boxedpath.ErrInvalidPath)
+			testutil.WantErr(t, f.SB.Join(f.SB.Root(), tt.elem...).Err(), boxedpath.ErrInvalidPath)
 		})
 	}
 }
@@ -87,81 +92,126 @@ func TestJoinAcceptsPathsInside(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(strings.Join(tt.elem, "|"), func(t *testing.T) {
-			p, err := f.SB.Join(tt.elem...)
-			if err != nil {
-				t.Fatalf("Join(%q) error = %v", tt.elem, err)
-			}
-			if want := filepath.FromSlash(tt.wantRel); p.Rel() != want {
-				t.Errorf("Join(%q).Rel() = %q, want %q", tt.elem, p.Rel(), want)
+			p := f.SB.Join(f.SB.Root(), tt.elem...)
+			if got, want := testutil.Rel(t, p), filepath.FromSlash(tt.wantRel); got != want {
+				t.Errorf("Join(root, %q) = %q, want %q", tt.elem, got, want)
 			}
 		})
 	}
 }
 
-func TestJoinIsRelativeToPath(t *testing.T) {
+func TestStringAndPathBasesAreEquivalent(t *testing.T) {
 	f := testutil.NewFixture(t)
-	data := testutil.MustJoin(t, f.SB, "data")
+	want := f.SB.Join(f.SB.Root(), "data", "safe.txt")
 
-	p, err := data.Join("..", "data", "safe.txt")
-	if err != nil {
-		t.Fatalf("Join error = %v", err)
-	}
-	if want := filepath.FromSlash("data/safe.txt"); p.Rel() != want {
-		t.Errorf("Rel() = %q, want %q", p.Rel(), want)
-	}
-	if _, err := data.Join("..", ".."); err == nil {
-		t.Error("Join escaped from a subdirectory")
+	for name, got := range map[string]boxedpath.Path{
+		"relative string base": f.SB.Join("data", "safe.txt"),
+		"single string":        f.SB.Join("data/safe.txt"),
+		"empty string base":    f.SB.Join("", "data", "safe.txt"),
+		"absolute root string": f.SB.Join(f.Root, "data", "safe.txt"),
+		"path base":            f.SB.Join(f.SB.Join("data"), "safe.txt"),
+		"clean":                f.SB.Clean("data/./x/../safe.txt"),
+	} {
+		if got != want {
+			t.Errorf("%s: got %v (err %v), want %v", name, got, got.Err(), want)
+		}
 	}
 }
 
-func TestPathEquality(t *testing.T) {
+func TestJoinIsRelativeToPathBase(t *testing.T) {
 	f := testutil.NewFixture(t)
-	a := testutil.MustJoin(t, f.SB, "data", "safe.txt")
-	b := testutil.MustJoin(t, f.SB, "data/./x/../safe.txt")
-	if a != b {
-		t.Errorf("equivalent paths compare unequal: %v != %v", a, b)
-	}
+	data := f.SB.Join("data")
 
-	other := testutil.NewFixture(t)
-	if a == testutil.MustJoin(t, other.SB, "data", "safe.txt") {
+	if got := testutil.Rel(t, f.SB.Join(data, "..", "data", "safe.txt")); got != filepath.FromSlash("data/safe.txt") {
+		t.Errorf("Join = %q, want %q", got, filepath.FromSlash("data/safe.txt"))
+	}
+	testutil.WantErr(t, f.SB.Join(data, "..", "..").Err(), boxedpath.ErrEscapesSandbox)
+}
+
+func TestInvalidPathStaysInvalid(t *testing.T) {
+	f := testutil.NewFixture(t)
+	bad := f.SB.Join("../escape")
+	want := bad.Err()
+
+	for name, p := range map[string]boxedpath.Path{
+		"Join":       f.SB.Join(bad, "x"),
+		"Join ..":    f.SB.Join(bad, "..", "..", "data"),
+		"Dir":        f.SB.Dir(bad),
+		"Clean":      f.SB.Clean(bad),
+		"Dir of Dir": f.SB.Dir(f.SB.Dir(bad)),
+	} {
+		if p.Err() != want {
+			t.Errorf("%s: Err() = %v, want the original %v", name, p.Err(), want)
+		}
+	}
+	if dir, file := f.SB.Split(bad); dir.Err() != want || file != "" {
+		t.Errorf("Split() = %v, %q; want invalid, \"\"", dir, file)
+	}
+	if got := f.SB.Base(bad); got != "" {
+		t.Errorf("Base() = %q, want \"\"", got)
+	}
+	if got := f.SB.Ext(bad); got != "" {
+		t.Errorf("Ext() = %q, want \"\"", got)
+	}
+	if _, err := f.SB.Rel(bad, "data"); err != want {
+		t.Errorf("Rel(bad, ...) error = %v, want %v", err, want)
+	}
+	if _, err := f.SB.Rel("data", bad); err != want {
+		t.Errorf("Rel(..., bad) error = %v, want %v", err, want)
+	}
+}
+
+func TestPathsCannotCrossSandboxes(t *testing.T) {
+	a, b := testutil.NewFixture(t), testutil.NewFixture(t)
+	pa := a.SB.Join("data", "safe.txt")
+
+	testutil.WantErr(t, b.SB.Join(pa).Err(), boxedpath.ErrCrossSandbox)
+	testutil.WantErr(t, b.SB.Dir(pa).Err(), boxedpath.ErrCrossSandbox)
+	_, err := b.SB.Rel(b.SB.Root(), pa)
+	testutil.WantErr(t, err, boxedpath.ErrCrossSandbox)
+
+	if pa == b.SB.Join("data", "safe.txt") {
 		t.Error("paths from different sandboxes compare equal")
 	}
 }
 
-func TestParent(t *testing.T) {
+func TestDir(t *testing.T) {
 	f := testutil.NewFixture(t)
-	p := testutil.MustJoin(t, f.SB, "a", "b", "c.txt")
+	p := f.SB.Join("a", "b", "c.txt")
 
 	var chain []string
 	for !p.IsRoot() {
-		p = p.Parent()
-		chain = append(chain, filepath.ToSlash(p.Rel()))
+		p = f.SB.Dir(p)
+		chain = append(chain, filepath.ToSlash(testutil.Rel(t, p)))
 	}
 	if want := []string{"a/b", "a", "."}; !slices.Equal(chain, want) {
-		t.Errorf("parent chain = %q, want %q", chain, want)
+		t.Errorf("Dir chain = %q, want %q", chain, want)
 	}
-	if root := f.SB.Root(); root.Parent() != root {
-		t.Error("root.Parent() is not the root")
+	if root := f.SB.Root(); f.SB.Dir(root) != root {
+		t.Error("Dir(root) is not the root")
+	}
+	if f.SB.Dir("a/b") != f.SB.Join("a") {
+		t.Error("Dir of a string differs from Dir of the Path")
 	}
 }
 
-func TestNameAccessors(t *testing.T) {
+func TestNameFunctions(t *testing.T) {
 	f := testutil.NewFixture(t)
-	p := testutil.MustJoin(t, f.SB, "docs", "report.final.pdf")
+	p := f.SB.Join("docs", "report.final.pdf")
 
-	if got := p.Base(); got != "report.final.pdf" {
+	if got := f.SB.Base(p); got != "report.final.pdf" {
 		t.Errorf("Base() = %q", got)
 	}
-	if got := p.Ext(); got != ".pdf" {
+	if got := f.SB.Base(f.SB.Root()); got != "." {
+		t.Errorf("Base(root) = %q, want %q", got, ".")
+	}
+	if got := f.SB.Ext(p); got != ".pdf" {
 		t.Errorf("Ext() = %q", got)
 	}
-	if got := p.Parts(); !slices.Equal(got, []string{"docs", "report.final.pdf"}) {
-		t.Errorf("Parts() = %q", got)
+	if got := f.SB.Ext("docs/README"); got != "" {
+		t.Errorf("Ext(no extension) = %q", got)
 	}
-	if got := f.SB.Root().Parts(); got != nil {
-		t.Errorf("root Parts() = %q, want nil", got)
-	}
-	if !f.SB.Root().IsRoot() || p.IsRoot() {
+	if !f.SB.Root().IsRoot() || p.IsRoot() || (boxedpath.Path{}).IsRoot() {
 		t.Error("IsRoot() is wrong")
 	}
 	if p.Sandbox() != f.SB {
@@ -169,29 +219,45 @@ func TestNameAccessors(t *testing.T) {
 	}
 }
 
-func TestWithExt(t *testing.T) {
+func TestSplit(t *testing.T) {
 	f := testutil.NewFixture(t)
-	p := testutil.MustJoin(t, f.SB, "docs", "report.txt")
 
-	tests := []struct{ ext, want string }{
-		{".md", "docs/report.md"},
-		{"", "docs/report"},
-		{".tar.gz", "docs/report.tar.gz"},
+	dir, file := f.SB.Split("docs/report.txt")
+	if dir != f.SB.Join("docs") || file != "report.txt" {
+		t.Errorf("Split() = %v, %q", dir, file)
+	}
+	if f.SB.Join(dir, file) != f.SB.Join("docs/report.txt") {
+		t.Error("Join(Split(p)) != p")
+	}
+	if dir, file := f.SB.Split(f.SB.Root()); dir != f.SB.Root() || file != "" {
+		t.Errorf("Split(root) = %v, %q", dir, file)
+	}
+}
+
+func TestRel(t *testing.T) {
+	f := testutil.NewFixture(t)
+
+	tests := []struct{ base, target, want string }{
+		{"", "a/b", "a/b"},
+		{"a", "a/b/c", "b/c"},
+		{"a/b", "a/c", "../c"},
+		{"a", "a", "."},
+		{"a/b", "", "../.."},
 	}
 	for _, tt := range tests {
-		got, err := p.WithExt(tt.ext)
+		got, err := f.SB.Rel(tt.base, tt.target)
 		if err != nil {
-			t.Fatalf("WithExt(%q) error = %v", tt.ext, err)
+			t.Fatalf("Rel(%q, %q) error = %v", tt.base, tt.target, err)
 		}
-		if want := filepath.FromSlash(tt.want); got.Rel() != want {
-			t.Errorf("WithExt(%q).Rel() = %q, want %q", tt.ext, got.Rel(), want)
+		if want := filepath.FromSlash(tt.want); got != want {
+			t.Errorf("Rel(%q, %q) = %q, want %q", tt.base, tt.target, got, want)
 		}
 	}
 
-	_, err := p.WithExt("/../../../etc/passwd")
-	testutil.WantErr(t, err, boxedpath.ErrInvalidPath)
-	_, err = f.SB.Root().WithExt(".txt")
-	testutil.WantErr(t, err, boxedpath.ErrSandboxRoot)
+	// Mixed argument types.
+	if got, _ := f.SB.Rel(f.SB.Root(), "x/y"); got != filepath.FromSlash("x/y") {
+		t.Errorf("Rel(root, %q) = %q", "x/y", got)
+	}
 }
 
 func TestStringMasksHostLocation(t *testing.T) {
@@ -202,8 +268,10 @@ func TestStringMasksHostLocation(t *testing.T) {
 		want string
 	}{
 		{f.SB.Root(), "[SANDBOX_ROOT]"},
-		{testutil.MustJoin(t, f.SB, "data", "safe.txt"), "[SANDBOX_ROOT]/data/safe.txt"},
-		{boxedpath.Path{}, ""},
+		{f.SB.Join("data", "safe.txt"), "[SANDBOX_ROOT]/data/safe.txt"},
+		{f.SB.Join(f.In("data")), "[SANDBOX_ROOT]/data"},
+		{f.SB.Join("../x"), "[INVALID_PATH]"},
+		{boxedpath.Path{}, "[INVALID_PATH]"},
 	}
 	for _, tt := range tests {
 		if got := tt.path.String(); got != tt.want {
@@ -212,15 +280,33 @@ func TestStringMasksHostLocation(t *testing.T) {
 	}
 }
 
+func TestErrorsReportCallerInput(t *testing.T) {
+	f := testutil.NewFixture(t)
+
+	tests := []struct {
+		path boxedpath.Path
+		want string
+	}{
+		{f.SB.Join("uploads", "../../x"), "boxedpath: join uploads/../../x: path escapes sandbox"},
+		{f.SB.Join(f.SB.Root(), "..", "x"), "boxedpath: join ../x: path escapes sandbox"},
+		{f.SB.Join("../x"), "boxedpath: join ../x: path escapes sandbox"},
+		{f.SB.Join("a", "b\x00"), "boxedpath: join a/b\x00: invalid path"},
+	}
+	for _, tt := range tests {
+		if got := tt.path.Err().Error(); got != tt.want {
+			t.Errorf("Err() = %q, want %q", got, tt.want)
+		}
+	}
+}
+
 func TestErrorsDoNotDiscloseHostLocation(t *testing.T) {
-	for _, policy := range []boxedpath.SymlinkPolicy{boxedpath.Disallow, boxedpath.UncheckedSymlinks} {
+	for _, policy := range policies {
 		t.Run(policy.String(), func(t *testing.T) {
 			f := testutil.NewFixture(t, boxedpath.WithSymlinkPolicy(policy))
 
-			_, joinErr := f.SB.Join("../../x")
-			_, readErr := testutil.MustJoin(t, f.SB, "missing.txt").ReadFile()
-			renameErr := testutil.MustJoin(t, f.SB, "missing.txt").Rename(testutil.MustJoin(t, f.SB, "b.txt"))
-			for _, err := range []error{joinErr, readErr, renameErr} {
+			_, readErr := os.ReadFile(f.SB.Join("missing.txt"))
+			renameErr := os.Rename(f.SB.Join("missing.txt"), f.SB.Join("b.txt"))
+			for _, err := range []error{f.SB.Join("../../x").Err(), readErr, renameErr} {
 				if err == nil {
 					t.Fatal("operation succeeded, want error")
 				}
@@ -233,36 +319,18 @@ func TestErrorsDoNotDiscloseHostLocation(t *testing.T) {
 }
 
 func TestZeroPath(t *testing.T) {
-	var p boxedpath.Path
-	if _, err := p.Join("x"); err == nil {
-		t.Error("Join on zero Path succeeded")
-	}
-	if _, err := p.ReadFile(); err == nil {
-		t.Error("ReadFile on zero Path succeeded")
-	}
-	if _, err := p.ValidateAndExpose(); err == nil {
-		t.Error("ValidateAndExpose on zero Path succeeded")
-	}
-	if _, err := p.WithExt(".x"); err == nil {
-		t.Error("WithExt on zero Path succeeded")
-	}
-	if p.UnsafeString() != "" {
-		t.Error("UnsafeString on zero Path is not empty")
-	}
-}
-
-func TestValidateAndExposeAndUnsafeString(t *testing.T) {
 	f := testutil.NewFixture(t)
-	p := testutil.MustJoin(t, f.SB, "data", "safe.txt")
+	var zero boxedpath.Path
 
-	got, err := p.ValidateAndExpose()
-	if err != nil {
-		t.Fatalf("ValidateAndExpose() error = %v", err)
+	testutil.WantErr(t, zero.Err(), boxedpath.ErrInvalidPath)
+	testutil.WantErr(t, f.SB.Join(zero, "x").Err(), boxedpath.ErrInvalidPath)
+	testutil.WantErr(t, f.SB.Dir(zero).Err(), boxedpath.ErrInvalidPath)
+	_, err := os.ReadFile(zero)
+	testutil.WantErr(t, err, boxedpath.ErrInvalidPath)
+	if zero.Sandbox() != nil {
+		t.Error("zero Path has a sandbox")
 	}
-	if want := f.In("data/safe.txt"); got != want {
-		t.Errorf("ValidateAndExpose() = %q, want %q", got, want)
-	}
-	if want := f.In("data/safe.txt"); p.UnsafeString() != want {
-		t.Errorf("UnsafeString() = %q, want %q", p.UnsafeString(), want)
+	if errors.Is(f.SB.Root().Err(), boxedpath.ErrInvalidPath) {
+		t.Error("root Path is invalid")
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	boxedpath "github.com/owasp-untrust/boxed_path_go"
+	"github.com/owasp-untrust/boxed_path_go/internal/core"
 )
 
 // Fixture is a sandbox together with a sibling directory outside it.
@@ -92,14 +93,26 @@ func MustWriteFile(t testing.TB, name, content string) {
 	}
 }
 
-// MustJoin joins elem onto the sandbox root, failing the test on error.
-func MustJoin(t testing.TB, sb *boxedpath.Sandbox, elem ...string) boxedpath.Path {
+// Rel returns p relative to the sandbox root, using OS separators, failing
+// the test if p is invalid.
+func Rel(t testing.TB, p boxedpath.Path) string {
 	t.Helper()
-	p, err := sb.Join(elem...)
+	rel, err := p.Sandbox().Rel(p.Sandbox().Root(), p)
 	if err != nil {
-		t.Fatalf("Join(%q) error = %v", elem, err)
+		t.Fatalf("Rel(%v) error = %v", p, err)
 	}
-	return p
+	return rel
+}
+
+// Expose returns the physical host path of p, validated against the file
+// system, failing the test on error.
+func Expose(t testing.TB, p boxedpath.Path) string {
+	t.Helper()
+	got, err := core.DangerouslyExposeUnderlyingPathString(p)
+	if err != nil {
+		t.Fatalf("DangerouslyExposeUnderlyingPathString(%v) error = %v", p, err)
+	}
+	return got
 }
 
 // WantErr fails the test unless err wraps target and is a *boxedpath.Error.
