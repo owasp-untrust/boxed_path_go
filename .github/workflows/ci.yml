@@ -8,6 +8,13 @@ on:
 permissions:
   contents: read
 
+# Use bash everywhere, including Windows, so that commands are parsed the
+# same way on every runner. PowerShell would split comma-separated flag
+# values such as -coverpkg.
+defaults:
+  run:
+    shell: bash
+
 jobs:
   test:
     name: test (${{ matrix.os }}, Go ${{ matrix.go }})
@@ -24,7 +31,6 @@ jobs:
           go-version: ${{ matrix.go }}
 
       - name: Check formatting
-        if: runner.os != 'Windows'
         run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
 
       - name: Vet
